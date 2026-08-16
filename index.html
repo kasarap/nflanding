@@ -262,6 +262,130 @@
       from { opacity: 0; transform: translateY(10px); }
       to   { opacity: 1; transform: translateY(0); }
     }
+
+    /* Plug control */
+    .plug-section {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 16px 18px;
+      animation: fadeUp .4s .45s ease both;
+    }
+
+    .plug-header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      font-size: 13px;
+      font-weight: 600;
+      color: var(--muted);
+      letter-spacing: 0.3px;
+      margin-bottom: 12px;
+    }
+
+    .plug-status {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      font-size: 11px;
+    }
+
+    .plug-dot {
+      width: 7px;
+      height: 7px;
+      border-radius: 50%;
+      background: var(--border2);
+    }
+
+    .plug-dot.connected { background: #3ecf6e; }
+    .plug-dot.disconnected { background: var(--accent); }
+
+    .plug-login {
+      display: flex;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+
+    .plug-login input {
+      flex: 1;
+      min-width: 120px;
+      background: var(--card2);
+      border: 1px solid var(--border2);
+      color: var(--text);
+      padding: 10px 12px;
+      border-radius: 9px;
+      font-size: 14px;
+      font-family: inherit;
+    }
+
+    .plug-login button {
+      background: var(--accent);
+      color: #fff;
+      border: none;
+      border-radius: 9px;
+      padding: 10px 16px;
+      font-size: 14px;
+      font-weight: 600;
+      cursor: pointer;
+      font-family: inherit;
+      -webkit-tap-highlight-color: transparent;
+    }
+
+    .plug-login-error {
+      width: 100%;
+      color: var(--accent);
+      font-size: 12px;
+      min-height: 1.2em;
+    }
+
+    .plug-buttons {
+      display: flex;
+      gap: 10px;
+    }
+
+    .plug-btn {
+      flex: 1;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 6px;
+      background: var(--card2);
+      border: 1px solid var(--border2);
+      border-radius: 12px;
+      padding: 14px 8px;
+      color: var(--text);
+      font-family: inherit;
+      cursor: pointer;
+      transition: border-color .2s, background .2s, transform .15s, opacity .2s;
+      -webkit-tap-highlight-color: transparent;
+    }
+
+    .plug-btn:active { transform: scale(0.96); }
+
+    .plug-btn.on {
+      border-color: var(--accent);
+      background: linear-gradient(180deg, rgba(232,0,61,.14), rgba(232,0,61,.05));
+    }
+
+    .plug-btn.offline {
+      opacity: 0.45;
+      cursor: not-allowed;
+    }
+
+    .plug-btn-name {
+      font-size: 12.5px;
+      font-weight: 600;
+      text-align: center;
+    }
+
+    .plug-btn-state {
+      font-size: 10.5px;
+      color: var(--muted);
+      text-transform: uppercase;
+      letter-spacing: 0.4px;
+    }
+
+    .plug-btn.on .plug-btn-state { color: var(--accent); }
   </style>
 </head>
 <body>
@@ -375,9 +499,175 @@
       <div class="card-arrow">›</div>
     </a>
 
+    <!-- Plug Control -->
+    <div class="plug-section" id="plug-section">
+      <div class="plug-header">
+        <span>Plug Control</span>
+        <span class="plug-status">
+          <span class="plug-dot" id="plug-dot"></span>
+          <span id="plug-status-text">—</span>
+        </span>
+      </div>
+
+      <div class="plug-login" id="plug-login">
+        <input type="password" id="plug-password" placeholder="Password" autocomplete="current-password">
+        <button id="plug-login-btn" type="button">Unlock</button>
+        <div class="plug-login-error" id="plug-login-error"></div>
+      </div>
+
+      <div class="plug-buttons" id="plug-buttons" style="display:none;"></div>
+    </div>
+
     <div class="footer">National Foam · Angleton Field</div>
 
   </div>
+
+  <script>
+  (function () {
+    // Talks to plug-relay (Node/Docker on Unraid, exposed via Cloudflare
+    // Tunnel) which forwards to the ESP32 controlling the 3 Kasa plugs.
+    const RELAY_ORIGIN = "https://ws.jonmercado.com";
+    const RELAY_WS_URL  = "wss://ws.jonmercado.com/ws";
+    const TOKEN_KEY = "plugRelayToken";
+    const TOKEN_EXPIRY_KEY = "plugRelayTokenExpiry";
+
+    const loginBox = document.getElementById("plug-login");
+    const passwordInput = document.getElementById("plug-password");
+    const loginBtn = document.getElementById("plug-login-btn");
+    const loginError = document.getElementById("plug-login-error");
+    const buttonsBox = document.getElementById("plug-buttons");
+    const dot = document.getElementById("plug-dot");
+    const statusText = document.getElementById("plug-status-text");
+
+    let ws = null;
+    let plugsById = {};
+
+    function getStoredToken() {
+      const token = localStorage.getItem(TOKEN_KEY);
+      const expiry = Number(localStorage.getItem(TOKEN_EXPIRY_KEY) || 0);
+      if (!token || Date.now() > expiry) return null;
+      return token;
+    }
+    function storeToken(token, expiresInMs) {
+      localStorage.setItem(TOKEN_KEY, token);
+      localStorage.setItem(TOKEN_EXPIRY_KEY, String(Date.now() + expiresInMs));
+    }
+    function clearToken() {
+      localStorage.removeItem(TOKEN_KEY);
+      localStorage.removeItem(TOKEN_EXPIRY_KEY);
+    }
+
+    async function login(password) {
+      const res = await fetch(RELAY_ORIGIN + "/api/login", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ password }),
+      });
+      if (!res.ok) throw new Error(res.status === 401 ? "Wrong password" : "Login failed");
+      const data = await res.json();
+      storeToken(data.token, data.expiresInMs);
+      return data.token;
+    }
+
+    function showButtons() {
+      loginBox.style.display = "none";
+      buttonsBox.style.display = "flex";
+      connect();
+    }
+    function showLogin(message) {
+      buttonsBox.style.display = "none";
+      loginBox.style.display = "flex";
+      loginError.textContent = message || "";
+    }
+
+    loginBtn.addEventListener("click", async () => {
+      loginError.textContent = "";
+      try {
+        await login(passwordInput.value);
+        passwordInput.value = "";
+        showButtons();
+      } catch (e) {
+        loginError.textContent = e.message;
+      }
+    });
+    passwordInput.addEventListener("keydown", (e) => {
+      if (e.key === "Enter") loginBtn.click();
+    });
+
+    function setStatus(connected) {
+      dot.className = "plug-dot " + (connected ? "connected" : "disconnected");
+      statusText.textContent = connected ? "Connected" : "Reconnecting…";
+    }
+
+    function render() {
+      buttonsBox.innerHTML = "";
+      Object.values(plugsById)
+        .sort((a, b) => a.id - b.id)
+        .forEach((plug) => {
+          const btn = document.createElement("button");
+          btn.type = "button";
+          btn.className = "plug-btn" + (plug.on ? " on" : "") + (!plug.online ? " offline" : "");
+          btn.disabled = !plug.online;
+
+          const name = document.createElement("span");
+          name.className = "plug-btn-name";
+          name.textContent = plug.name;
+
+          const state = document.createElement("span");
+          state.className = "plug-btn-state";
+          state.textContent = plug.online ? (plug.on ? "On" : "Off") : "Offline";
+
+          btn.appendChild(name);
+          btn.appendChild(state);
+          btn.addEventListener("click", () => sendCommand(plug.id, "toggle"));
+          buttonsBox.appendChild(btn);
+        });
+    }
+
+    function sendCommand(id, action) {
+      if (!ws || ws.readyState !== WebSocket.OPEN) return;
+      ws.send(JSON.stringify({ type: "cmd", id, action }));
+    }
+
+    function connect() {
+      const token = getStoredToken();
+      if (!token) {
+        showLogin("Session expired — unlock again.");
+        return;
+      }
+      ws = new WebSocket(RELAY_WS_URL + "?role=client&token=" + encodeURIComponent(token));
+
+      ws.onopen = () => setStatus(true);
+
+      ws.onmessage = (event) => {
+        let msg;
+        try { msg = JSON.parse(event.data); } catch { return; }
+        if (msg.type === "state") {
+          for (const p of msg.plugs) plugsById[p.id] = p;
+          render();
+        }
+      };
+
+      ws.onclose = (event) => {
+        setStatus(false);
+        if (event.code === 4001) {
+          clearToken();
+          showLogin("Session expired — unlock again.");
+          return;
+        }
+        setTimeout(connect, 3000);
+      };
+
+      ws.onerror = () => ws.close();
+    }
+
+    if (getStoredToken()) {
+      showButtons();
+    } else {
+      showLogin();
+    }
+  })();
+  </script>
 
 </body>
 </html>
