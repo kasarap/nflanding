@@ -524,12 +524,14 @@
 
   <script>
   (function () {
-    // Talks to plug-relay (Node/Docker on Unraid, exposed via Cloudflare
-    // Tunnel) which forwards to the ESP32 controlling the 3 Kasa plugs.
-    const RELAY_ORIGIN = "https://ws.jonmercado.com";
-    const RELAY_WS_URL  = "wss://ws.jonmercado.com/ws";
-    const TOKEN_KEY = "plugRelayToken";
-    const TOKEN_EXPIRY_KEY = "plugRelayTokenExpiry";
+    // Talks to the kasa-toggle-proxy Cloudflare Worker, which authenticates
+    // the session and forwards requests (over Tailscale Funnel) to a small
+    // Flask service on Unraid that controls the 3 Kasa plugs via TP-Link's
+    // cloud API — no ESP32 or local network access required.
+    const WORKER_URL = "https://kasa-toggle-proxy.kasarap.workers.dev";
+    const TOKEN_KEY = "plugToken";
+    const TOKEN_EXPIRY_KEY = "plugTokenExpiry";
+    const POLL_INTERVAL_MS = 10000;
 
     const loginBox = document.getElementById("plug-login");
     const passwordInput = document.getElementById("plug-password");
@@ -539,8 +541,8 @@
     const dot = document.getElementById("plug-dot");
     const statusText = document.getElementById("plug-status-text");
 
-    let ws = null;
-    let plugsById = {};
+    let plugsByAlias = {};
+    let pollTimer = null;
 
     function getStoredToken() {
       const token = localStorage.getItem(TOKEN_KEY);
@@ -558,7 +560,7 @@
     }
 
     async function login(password) {
-      const res = await fetch(RELAY_ORIGIN + "/api/login", {
+      const res = await fetch(WORKER_URL + "/login", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ password }),
@@ -572,9 +574,10 @@
     function showButtons() {
       loginBox.style.display = "none";
       buttonsBox.style.display = "flex";
-      connect();
+      startPolling();
     }
     function showLogin(message) {
+      stopPolling();
       buttonsBox.style.display = "none";
       loginBox.style.display = "flex";
       loginError.textContent = message || "";
@@ -601,64 +604,96 @@
 
     function render() {
       buttonsBox.innerHTML = "";
-      Object.values(plugsById)
-        .sort((a, b) => a.id - b.id)
+      Object.values(plugsByAlias)
+        .sort((a, b) => a.alias.localeCompare(b.alias))
         .forEach((plug) => {
           const btn = document.createElement("button");
           btn.type = "button";
-          btn.className = "plug-btn" + (plug.on ? " on" : "") + (!plug.online ? " offline" : "");
-          btn.disabled = !plug.online;
+          btn.className = "plug-btn" + (plug.on ? " on" : "");
+          btn.disabled = !!plug.pending;
 
           const name = document.createElement("span");
           name.className = "plug-btn-name";
-          name.textContent = plug.name;
+          name.textContent = plug.alias;
 
           const state = document.createElement("span");
           state.className = "plug-btn-state";
-          state.textContent = plug.online ? (plug.on ? "On" : "Off") : "Offline";
+          state.textContent = plug.pending ? "…" : (plug.on ? "On" : "Off");
 
           btn.appendChild(name);
           btn.appendChild(state);
-          btn.addEventListener("click", () => sendCommand(plug.id, "toggle"));
+          btn.addEventListener("click", () => sendCommand(plug.alias));
           buttonsBox.appendChild(btn);
         });
     }
 
-    function sendCommand(id, action) {
-      if (!ws || ws.readyState !== WebSocket.OPEN) return;
-      ws.send(JSON.stringify({ type: "cmd", id, action }));
-    }
-
-    function connect() {
+    async function authFetch(path, options) {
       const token = getStoredToken();
       if (!token) {
         showLogin("Session expired — unlock again.");
-        return;
+        throw new Error("No token");
       }
-      ws = new WebSocket(RELAY_WS_URL + "?role=client&token=" + encodeURIComponent(token));
+      const res = await fetch(WORKER_URL + path, {
+        ...(options || {}),
+        headers: {
+          ...((options && options.headers) || {}),
+          Authorization: "Bearer " + token,
+        },
+      });
+      if (res.status === 401) {
+        clearToken();
+        showLogin("Session expired — unlock again.");
+        throw new Error("Unauthorized");
+      }
+      return res;
+    }
 
-      ws.onopen = () => setStatus(true);
+    async function fetchStatus() {
+      try {
+        const res = await authFetch("/status");
+        const data = await res.json();
+        for (const p of data.plugs) {
+          plugsByAlias[p.alias] = { alias: p.alias, on: p.on, pending: false };
+        }
+        render();
+        setStatus(true);
+      } catch (e) {
+        setStatus(false);
+      }
+    }
 
-      ws.onmessage = (event) => {
-        let msg;
-        try { msg = JSON.parse(event.data); } catch { return; }
-        if (msg.type === "state") {
-          for (const p of msg.plugs) plugsById[p.id] = p;
+    async function sendCommand(alias) {
+      if (plugsByAlias[alias]) {
+        plugsByAlias[alias].pending = true;
+        render();
+      }
+      try {
+        const res = await authFetch("/toggle", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ alias }),
+        });
+        const data = await res.json();
+        for (const p of data.plugs) {
+          plugsByAlias[p.alias] = { alias: p.alias, on: p.on, pending: false };
+        }
+        render();
+      } catch (e) {
+        if (plugsByAlias[alias]) {
+          plugsByAlias[alias].pending = false;
           render();
         }
-      };
+      }
+    }
 
-      ws.onclose = (event) => {
-        setStatus(false);
-        if (event.code === 4001) {
-          clearToken();
-          showLogin("Session expired — unlock again.");
-          return;
-        }
-        setTimeout(connect, 3000);
-      };
-
-      ws.onerror = () => ws.close();
+    function startPolling() {
+      fetchStatus();
+      stopPolling();
+      pollTimer = setInterval(fetchStatus, POLL_INTERVAL_MS);
+    }
+    function stopPolling() {
+      if (pollTimer) clearInterval(pollTimer);
+      pollTimer = null;
     }
 
     if (getStoredToken()) {
